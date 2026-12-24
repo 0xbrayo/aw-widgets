@@ -105,6 +105,8 @@ The widget connects to ActivityWatch at `127.0.0.1:5600`. Categories are edited 
 
 The widget caches category rules, colors and day/week boundaries locally on first use. After changing these in ActivityWatch, click **↻** beside the update time on any widget to refresh settings across all widgets. Activity totals still update automatically. macOS controls when updates appear.
 
+If ActivityWatch hasn’t saved any category rules yet, the widget checks again on the next update. If ActivityWatch goes offline, **Offline · Cached** shows the last report for the same settings, AFK mode and ActivityWatch day. Start ActivityWatch to fetch a new report after your configured day starts, after refreshing settings, or when upgrading from a version that stored separate snapshots for each time range.
+
 ## Development notes
 
 Run `make test` to check category totals, AFK query selection and day boundaries without a running server.

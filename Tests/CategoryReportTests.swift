@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Run with make test. No live server, user settings or widget container required.
 @main
@@ -113,6 +114,20 @@ struct CategoryReportTests {
         let slices = CategoryReport.Day.periods(in: partial, hourly: true)
         precondition(slices.map(\.duration) == [3600, 1800])
         precondition(CategoryReport.Day.periods(in: intervals[3], hourly: true).count == 23)
+        // In Los Angeles, 02:00 does not exist on the spring transition day.
+        let skipped = DaySettings(startOfDay: "02:00", startOfWeek: "Monday")
+        let springDay = DateInterval(start: date(8, 3), end: date(8, 4))
+        let activity = CategoryReport.Slice(start: springDay.start, categories: [
+            CategoryDuration(path: ["Work"], seconds: 1800, colorHex: nil)
+        ])
+        let spring = CategoryReport(hostname: "test", fetchedAt: springDay.end, settings: skipped,
+                                    roots: ["Work"], colors: [:],
+                                    days: [.init(interval: springDay, slices: [activity])])
+        let resolved = spring.snapshot(range: .today, focus: nil, calendar: calendar)
+        precondition(resolved.periodStart == springDay.start)
+        precondition(resolved.hourly[0] == 1800 && resolved.hourly[1] == nil)
+        precondition(resolved.stack(at: 0).first?.seconds == 1800)
+
         let fall = calendar.date(from: DateComponents(year: 2026, month: 11, day: 2, hour: 12))!
         let midnight = DaySettings(startOfDay: "00:00", startOfWeek: "Monday")
         let previous = TimeRange.yesterday.period(now: fall, calendar: calendar, daySettings: midnight)
@@ -140,6 +155,9 @@ struct CategoryReportTests {
         let user = try AWUserSettings(from: ["classes": value])
         precondition(user.rootNames == ["Work"])
         try await testSettingsCache(user)
+        try await testMissingClasses(user)
+        try await testReports(user, rollover: false)
+        try await testReports(user, rollover: true)
         let all = AWClient.queryLines(host: "test", classes: user.classes, excludeAFK: false).joined()
         let active = AWClient.queryLines(host: "test", classes: user.classes, excludeAFK: true).joined()
         precondition(all.contains("aw-watcher-window_test") && !all.contains("afk"))
@@ -190,23 +208,111 @@ struct CategoryReportTests {
         precondition(TimeRange.allCases.map(\.abbreviation) == ["T", "Y", "W", "7D"])
     }
 
+    private static func testMissingClasses(_ configured: AWUserSettings) async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let missing = try AWUserSettings(from: [:])
+        let empty = try AWUserSettings(from: ["classes": .array([])])
+        precondition(missing.classes.isEmpty && missing.classesMissing == true)
+        precondition(empty.classes.isEmpty && empty.classesMissing == false)
+        precondition((try? AWUserSettings(from: ["classes": .string("invalid")])) == nil)
+
+        let first = SharedStore(settingsURL: url, fetchSettings: { missing })
+        _ = try await first.settings()
+        let next = SharedStore(settingsURL: url, fetchSettings: { configured })
+        let detected = try await next.settings()
+        precondition(detected.rootNames == ["Work"])
+        let cleared = try await first.settings(forceRefresh: true)
+        precondition(cleared.classes.isEmpty)
+        let restored = try await next.settings()
+        precondition(restored.rootNames == ["Work"])
+    }
+
+    private static func testReports(_ initial: AWUserSettings, rollover: Bool) async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("settings.json")
+        try JSONEncoder().encode(initial).write(to: url)
+        let changed = try AWUserSettings(from: ["classes": .array([])])
+        let boundary = TimeRange.today.period(daySettings: initial.daySettings).start
+        let before = boundary.addingTimeInterval(-1)
+        let clock = OSAllocatedUnfairLock(initialState: before)
+        let started = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        let store = SharedStore(settingsURL: url, clock: { clock.withLock { $0 } },
+            fetchReport: { excludeAFK, settings, now in
+                if excludeAFK && settings.revision == initial.revision && now == before {
+                    started.continuation.finish()
+                    for await _ in release.stream {}
+                }
+                let days = TimeRange.lastSevenDays(now: now, daySettings: settings.daySettings)
+                return CategoryReport(hostname: "test", fetchedAt: now, settings: settings.daySettings,
+                                      roots: settings.rootNames, colors: [:],
+                                      days: days.map { .init(interval: $0, slices: []) },
+                                      settingsRevision: settings.revision)
+            }, fetchSettings: { changed })
+
+        // Populate the other AFK mode and verify offline reuse before invalidation.
+        _ = try await store.report(excludeAFK: false, maxAge: 300)
+        let offline = SharedStore(settingsURL: url, clock: { clock.withLock { $0 } },
+            fetchReport: { _, _, _ in throw URLError(.notConnectedToInternet) },
+            fetchSettings: { throw URLError(.notConnectedToInternet) })
+        do {
+            _ = try await offline.report(excludeAFK: false, maxAge: 0)
+            preconditionFailure("An expired report must require a live request")
+        } catch let error as URLError {
+            precondition(error.code == .notConnectedToInternet)
+        }
+        let cached = await offline.cachedReport(excludeAFK: false)
+        let absent = await store.cachedReport(excludeAFK: true)
+        precondition(cached?.settingsRevision == initial.revision && absent == nil)
+
+        // Avoid hanging the test runner if a regression joins the blocked request.
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(10))
+            preconditionFailure("Timed out waiting for an independent report")
+        }
+        defer { timeout.cancel() }
+        let slow = Task { try await store.report(excludeAFK: true, maxAge: 300) }
+        for await _ in started.stream {}
+        if rollover {
+            clock.withLock { $0 = boundary }
+        } else {
+            _ = try await store.settings(forceRefresh: true)
+        }
+        let invalidated = await offline.cachedReport(excludeAFK: false)
+        precondition(invalidated == nil)
+        if rollover {
+            // This must start a new request even while the old day is still in flight.
+            let fresh = try await store.report(excludeAFK: true, maxAge: 300)
+            precondition(fresh.fetchedAt == boundary)
+        }
+        release.continuation.finish()
+        let result = try await slow.value
+        let saved = await store.cachedReport(excludeAFK: true)
+        precondition(result.settingsRevision == (rollover ? initial.revision : changed.revision))
+        precondition(result.fetchedAt == (rollover ? boundary : before))
+        precondition(saved?.settingsRevision == result.settingsRevision && saved?.fetchedAt == result.fetchedAt)
+    }
+
     private static func testSettingsCache(_ initial: AWUserSettings) async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }
-        let store = SharedStore(settingsURL: file) { initial }
+        let store = SharedStore(settingsURL: file, fetchSettings: { initial })
         let first = try await store.settings()
         precondition(first.revision == initial.revision)
 
         let classes = ##"[{"name":["New"],"rule":{"type":"none"},"data":{"color":"#000000"}}]"##
         let value = try JSONDecoder().decode(AnyCodableJSON.self, from: Data(classes.utf8))
         let changed = try AWUserSettings(from: ["classes": value])
-        let restarted = SharedStore(settingsURL: file) { changed }
+        let restarted = SharedStore(settingsURL: file, fetchSettings: { changed })
         let cached = try await restarted.settings()
         precondition(cached.revision == initial.revision && cached.rootNames == ["Work"])
         let refreshed = try await restarted.settings(forceRefresh: true)
         precondition(refreshed.revision == changed.revision && refreshed.rootNames == ["New"])
 
-        let offline = SharedStore(settingsURL: file) { throw URLError(.notConnectedToInternet) }
+        let offline = SharedStore(settingsURL: file, fetchSettings: { throw URLError(.notConnectedToInternet) })
         do {
             _ = try await offline.settings(forceRefresh: true)
             preconditionFailure("Offline refresh should fail")

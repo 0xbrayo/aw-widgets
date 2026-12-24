@@ -5,26 +5,56 @@ actor SharedStore {
     static let shared = SharedStore()
     private let settingsURL: URL
     private let fetchSettings: @Sendable () async throws -> AWUserSettings
+    private let fetchReport: @Sendable (Bool, AWUserSettings, Date) async throws -> CategoryReport
+    private let clock: @Sendable () -> Date
     private var pendingSettings: Task<AWUserSettings, Error>?
-    private var pending: [Bool: (revision: UUID, task: Task<CategoryReport, Error>)] = [:]
+    private var pending: [Bool: (key: ReportKey, task: Task<CategoryReport, Error>)] = [:]
+
+    private struct ReportKey: Equatable {
+        let revision: UUID
+        let day: Date
+
+        init(_ settings: AWUserSettings, at now: Date) {
+            revision = settings.revision
+            day = TimeRange.today.period(now: now, daySettings: settings.daySettings).start
+        }
+
+        func matches(_ report: CategoryReport) -> Bool {
+            report.settingsRevision == revision && report.days.last?.interval.start == day
+        }
+    }
 
     init(
         settingsURL: URL = SharedStore.directory.appendingPathComponent("settings.json"),
+        clock: @escaping @Sendable () -> Date = { Date() },
+        fetchReport: @escaping @Sendable (Bool, AWUserSettings, Date) async throws -> CategoryReport = {
+            try await AWClient().fetchReport(excludeAFK: $0, settings: $1, now: $2)
+        },
         fetchSettings: @escaping @Sendable () async throws -> AWUserSettings = { try await AWClient().fetchSettings() }
     ) {
         self.settingsURL = settingsURL
+        self.clock = clock
+        self.fetchReport = fetchReport
         self.fetchSettings = fetchSettings
+    }
+
+    private func savedSettings() -> AWUserSettings? {
+        guard let data = try? Data(contentsOf: settingsURL) else { return nil }
+        return try? JSONDecoder().decode(AWUserSettings.self, from: data)
     }
 
     /// The picker and both AFK modes share one persistent copy of the AW rules.
     func settings(forceRefresh: Bool = false) async throws -> AWUserSettings {
         if let task = pendingSettings { return try await task.value }
-        if !forceRefresh, let data = try? Data(contentsOf: settingsURL),
-           let saved = try? JSONDecoder().decode(AWUserSettings.self, from: data) {
-            return saved
-        }
+        let saved = savedSettings()
+        if !forceRefresh, let saved, saved.classesMissing != true { return saved }
         let task = Task {
             let fresh = try await fetchSettings()
+            // Recheck omitted rules without invalidating concurrent reports on every lookup.
+            if !forceRefresh, fresh.classesMissing == true, let saved,
+               saved.classesMissing == true, saved.daySettings == fresh.daySettings {
+                return saved
+            }
             try JSONEncoder().encode(fresh).write(to: settingsURL, options: .atomic)
             return fresh
         }
@@ -33,28 +63,47 @@ actor SharedStore {
         return try await task.value
     }
 
-    /// A manual settings change also invalidates recent reports in both AFK modes.
-    func report(excludeAFK: Bool, now: Date, maxAge: TimeInterval) async throws -> CategoryReport {
-        let settings = try await settings()
-        if let saved = Self.load(excludeAFK: excludeAFK, now: now),
-           saved.settingsRevision == settings.revision, now.timeIntervalSince(saved.fetchedAt) < maxAge {
-            return saved
+    func categoryNames() async throws -> [String] {
+        do {
+            return try await settings().rootNames
+        } catch {
+            // A failed refresh can still leave a usable settings file.
+            guard let saved = savedSettings() else { throw error }
+            return saved.rootNames
         }
-        if let request = pending[excludeAFK], request.revision == settings.revision {
-            return try await request.task.value
+    }
+
+    func report(excludeAFK: Bool, maxAge: TimeInterval) async throws -> CategoryReport {
+        // Retry once if settings changed or the ActivityWatch day rolled over during a fetch.
+        for _ in 0..<2 {
+            let settings = try await settings()
+            let now = clock()
+            let key = ReportKey(settings, at: now)
+            if let saved = load(excludeAFK: excludeAFK, key: key, now: now),
+               now.timeIntervalSince(saved.fetchedAt) < maxAge {
+                return saved
+            }
+
+            let task: Task<CategoryReport, Error>
+            if let request = pending[excludeAFK], request.key == key {
+                task = request.task
+            } else {
+                task = Task { try await fetchReport(excludeAFK, settings, now) }
+                pending[excludeAFK] = (key, task)
+            }
+            defer {
+                if pending[excludeAFK]?.task == task { pending[excludeAFK] = nil }
+            }
+            let report = try await task.value
+            // Every waiter must revalidate, including callers sharing an existing task.
+            guard let current = savedSettings(), ReportKey(current, at: clock()) == key,
+                  key.matches(report) else { continue }
+            if pending[excludeAFK]?.task == task, let data = try? JSONEncoder().encode(report) {
+                try? data.write(to: reportURL(excludeAFK: excludeAFK), options: .atomic)
+            }
+            return report
         }
-        let task = Task {
-            try await AWClient().fetchReport(excludeAFK: excludeAFK, settings: settings, now: now)
-        }
-        pending[excludeAFK] = (settings.revision, task)
-        defer {
-            if pending[excludeAFK]?.revision == settings.revision { pending[excludeAFK] = nil }
-        }
-        let report = try await task.value
-        if pending[excludeAFK]?.revision == settings.revision {
-            Self.save(report, excludeAFK: excludeAFK)
-        }
-        return report
+        throw CancellationError()
     }
 
     private static let directory: URL = {
@@ -64,20 +113,21 @@ actor SharedStore {
         return dir
     }()
 
-    private static func reportURL(excludeAFK: Bool) -> URL {
-        directory.appendingPathComponent(excludeAFK ? "active-days.json" : "all-days.json")
+    private func reportURL(excludeAFK: Bool) -> URL {
+        settingsURL.deletingLastPathComponent().appendingPathComponent(excludeAFK ? "active-days.json" : "all-days.json")
     }
 
-    private static func save(_ report: CategoryReport, excludeAFK: Bool) {
-        guard let data = try? JSONEncoder().encode(report) else { return }
-        try? data.write(to: reportURL(excludeAFK: excludeAFK), options: .atomic)
+    /// Offline reads relax age only. Never relabel a different day or settings revision.
+    func cachedReport(excludeAFK: Bool) -> CategoryReport? {
+        guard let settings = savedSettings() else { return nil }
+        let now = clock()
+        return load(excludeAFK: excludeAFK, key: ReportKey(settings, at: now), now: now)
     }
 
-    static func load(excludeAFK: Bool, now: Date = Date()) -> CategoryReport? {
+    private func load(excludeAFK: Bool, key: ReportKey, now: Date) -> CategoryReport? {
         guard let data = try? Data(contentsOf: reportURL(excludeAFK: excludeAFK)),
               let report = try? JSONDecoder().decode(CategoryReport.self, from: data),
-              report.fetchedAt <= now,
-              report.days.last?.interval.start == TimeRange.today.period(now: now, daySettings: report.settings).start
+              report.fetchedAt <= now, key.matches(report)
         else { return nil }
         return report
     }
