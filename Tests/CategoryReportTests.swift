@@ -156,6 +156,14 @@ struct CategoryReportTests {
         precondition(user.rootNames == ["Work"])
         try await testSettingsCache(user)
         try await testMissingClasses(user)
+        // Avoid hanging the test runner if a regression joins the blocked request.
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(10))
+            preconditionFailure("Timed out waiting for concurrent requests")
+        }
+        defer { timeout.cancel() }
+        try await testForcedRefresh()
+        try await testPreviewAndFreshCache(user)
         try await testReports(user, rollover: false)
         try await testReports(user, rollover: true)
         let all = AWClient.queryLines(host: "test", classes: user.classes, excludeAFK: false).joined()
@@ -228,6 +236,83 @@ struct CategoryReportTests {
         precondition(restored.rootNames == ["Work"])
     }
 
+    private static func testForcedRefresh() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let saved = try AWUserSettings(from: [:])
+        let background = try AWUserSettings(from: [:])
+        let refreshed = try AWUserSettings(from: [:])
+        try JSONEncoder().encode(saved).write(to: url)
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let started = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        let store = SharedStore(settingsURL: url, fetchSettings: {
+            let count = calls.withLock { $0 += 1; return $0 }
+            if count == 1 {
+                started.continuation.finish()
+                for await _ in release.stream {}
+                return background
+            }
+            return refreshed
+        })
+
+        let slow = Task { try await store.settings() }
+        for await _ in started.stream {}
+        let forced = try await store.settings(forceRefresh: true)
+        release.continuation.finish()
+        let resumed = try await slow.value
+        let disk = try JSONDecoder().decode(AWUserSettings.self, from: Data(contentsOf: url))
+        precondition(calls.withLock { $0 } == 2)
+        precondition(forced.revision == refreshed.revision && resumed.revision == refreshed.revision)
+        precondition(disk.revision == refreshed.revision)
+    }
+
+    private static func testPreviewAndFreshCache(_ initial: AWUserSettings) async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("settings.json")
+        let now = Date()
+        let provider = CategoryTimelineProvider()
+        let configuration = CategoryWidgetConfiguration()
+        configuration.excludeAFK = true
+        let previewStore = SharedStore(settingsURL: url, clock: { now },
+            fetchReport: { _, _, _ in preconditionFailure("Preview fetched activity") },
+            fetchSettings: { preconditionFailure("Preview fetched settings") })
+        let sample = await provider.entry(for: configuration, family: .systemMedium, preview: true, store: previewStore)
+        precondition(sample.snapshot.fetchedAt == CategorySnapshot.placeholder.fetchedAt)
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        precondition(files.isEmpty)
+
+        let changed = try AWUserSettings(from: ["classes": .array([])])
+        let replacement = try JSONEncoder().encode(changed)
+        let replace = OSAllocatedUnfairLock(initialState: false)
+        let live = SharedStore(settingsURL: url, clock: {
+            // The clock is read immediately after awaiting settings, before the cache lookup.
+            if replace.withLock({ flag in defer { flag = false }; return flag }) {
+                try! replacement.write(to: url, options: .atomic)
+            }
+            return now
+        }, fetchReport: { _, settings, date in
+            let days = TimeRange.lastSevenDays(now: date, daySettings: settings.daySettings)
+            return CategoryReport(hostname: "cached-host", fetchedAt: date, settings: settings.daySettings,
+                                  roots: settings.rootNames, colors: [:],
+                                  days: days.map { .init(interval: $0, slices: []) },
+                                  settingsRevision: settings.revision)
+        }, fetchSettings: { initial })
+        let first = try await live.report(excludeAFK: true, maxAge: 300)
+        precondition(first.settingsRevision == initial.revision)
+        configuration.excludeAFK = false
+        let otherMode = await provider.entry(for: configuration, family: .systemMedium, preview: true, store: previewStore)
+        precondition(otherMode.snapshot.fetchedAt == CategorySnapshot.placeholder.fetchedAt)
+        configuration.excludeAFK = true
+        let cached = await provider.entry(for: configuration, family: .systemMedium, preview: true, store: previewStore)
+        precondition(cached.snapshot.serverHostname == "cached-host")
+        replace.withLock { $0 = true }
+        let result = try await live.report(excludeAFK: true, maxAge: 300)
+        precondition(result.settingsRevision == changed.revision && result.roots.isEmpty)
+    }
+
     private static func testReports(_ initial: AWUserSettings, rollover: Bool) async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
@@ -240,9 +325,17 @@ struct CategoryReportTests {
         let clock = OSAllocatedUnfairLock(initialState: before)
         let started = AsyncStream<Void>.makeStream()
         let release = AsyncStream<Void>.makeStream()
-        let store = SharedStore(settingsURL: url, clock: { clock.withLock { $0 } },
+        let joining = AsyncStream<Void>.makeStream()
+        let watchJoin = OSAllocatedUnfairLock(initialState: false)
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        let store = SharedStore(settingsURL: url, clock: {
+            let now = clock.withLock { $0 }
+            if watchJoin.withLock({ $0 }) { joining.continuation.finish() }
+            return now
+        },
             fetchReport: { excludeAFK, settings, now in
                 if excludeAFK && settings.revision == initial.revision && now == before {
+                    count.withLock { $0 += 1 }
                     started.continuation.finish()
                     for await _ in release.stream {}
                 }
@@ -268,14 +361,15 @@ struct CategoryReportTests {
         let absent = await store.cachedReport(excludeAFK: true)
         precondition(cached?.settingsRevision == initial.revision && absent == nil)
 
-        // Avoid hanging the test runner if a regression joins the blocked request.
-        let timeout = Task {
-            try await Task.sleep(for: .seconds(10))
-            preconditionFailure("Timed out waiting for an independent report")
-        }
-        defer { timeout.cancel() }
         let slow = Task { try await store.report(excludeAFK: true, maxAge: 300) }
         for await _ in started.stream {}
+        // The actor cannot service another call between reading the clock and awaiting
+        // the shared task. Use a subsequent actor call as a barrier before invalidation.
+        watchJoin.withLock { $0 = true }
+        let waiter = Task { try await store.report(excludeAFK: true, maxAge: 300) }
+        for await _ in joining.stream {}
+        watchJoin.withLock { $0 = false }
+        _ = await store.cachedReport(excludeAFK: true)
         if rollover {
             clock.withLock { $0 = boundary }
         } else {
@@ -290,6 +384,10 @@ struct CategoryReportTests {
         }
         release.continuation.finish()
         let result = try await slow.value
+        let joined = try await waiter.value
+        precondition(count.withLock { $0 } == 1)
+        precondition(joined.settingsRevision == result.settingsRevision && joined.fetchedAt == result.fetchedAt)
+        precondition(joined.days.last?.interval.start == result.days.last?.interval.start)
         let saved = await store.cachedReport(excludeAFK: true)
         precondition(result.settingsRevision == (rollover ? initial.revision : changed.revision))
         precondition(result.fetchedAt == (rollover ? boundary : before))

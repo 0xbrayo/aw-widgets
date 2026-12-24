@@ -7,7 +7,7 @@ actor SharedStore {
     private let fetchSettings: @Sendable () async throws -> AWUserSettings
     private let fetchReport: @Sendable (Bool, AWUserSettings, Date) async throws -> CategoryReport
     private let clock: @Sendable () -> Date
-    private var pendingSettings: Task<AWUserSettings, Error>?
+    private var pendingSettings: (id: UUID, forced: Bool, task: Task<AWUserSettings, Error>)?
     private var pending: [Bool: (key: ReportKey, task: Task<CategoryReport, Error>)] = [:]
 
     private struct ReportKey: Equatable {
@@ -45,11 +45,20 @@ actor SharedStore {
 
     /// The picker and both AFK modes share one persistent copy of the AW rules.
     func settings(forceRefresh: Bool = false) async throws -> AWUserSettings {
-        if let task = pendingSettings { return try await task.value }
+        if let request = pendingSettings, !forceRefresh || request.forced {
+            return try await request.task.value
+        }
         let saved = savedSettings()
         if !forceRefresh, let saved, saved.classesMissing != true { return saved }
+        let id = UUID()
         let task = Task {
             let fresh = try await fetchSettings()
+            // A manual refresh supersedes a background lookup. Only the owner may write.
+            guard pendingSettings?.id == id else {
+                if let newer = pendingSettings { return try await newer.task.value }
+                guard let current = savedSettings() else { throw CancellationError() }
+                return current
+            }
             // Recheck omitted rules without invalidating concurrent reports on every lookup.
             if !forceRefresh, fresh.classesMissing == true, let saved,
                saved.classesMissing == true, saved.daySettings == fresh.daySettings {
@@ -58,8 +67,10 @@ actor SharedStore {
             try JSONEncoder().encode(fresh).write(to: settingsURL, options: .atomic)
             return fresh
         }
-        pendingSettings = task
-        defer { pendingSettings = nil }
+        pendingSettings = (id, forceRefresh, task)
+        defer {
+            if pendingSettings?.id == id { pendingSettings = nil }
+        }
         return try await task.value
     }
 
@@ -81,6 +92,8 @@ actor SharedStore {
             let key = ReportKey(settings, at: now)
             if let saved = load(excludeAFK: excludeAFK, key: key, now: now),
                now.timeIntervalSince(saved.fetchedAt) < maxAge {
+                // Another settings task may have committed before this caller resumed.
+                guard savedSettings()?.revision == key.revision else { continue }
                 return saved
             }
 
