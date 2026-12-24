@@ -170,6 +170,8 @@ struct ServerInfo: Codable, Sendable {
 /// Subset of AW `/settings` used by the widget (categories + day boundaries).
 struct AWUserSettings: Codable, Sendable {
     let revision: UUID
+    // Optional so existing settings files still decode. Missing rules need another lookup.
+    let classesMissing: Bool?
     let classes: [AWCategoryClass]
     let daySettings: DaySettings
 
@@ -186,11 +188,12 @@ struct AWUserSettings: Codable, Sendable {
 
     init(from settings: [String: AnyCodableJSON]) throws {
         revision = UUID()
+        classesMissing = settings["classes"] == nil
         if let classesValue = settings["classes"] {
             let data = try JSONEncoder().encode(classesValue)
             classes = try JSONDecoder().decode([AWCategoryClass].self, from: data)
         } else {
-            throw AWClientError.decoding("Missing ActivityWatch categories")
+            classes = []
         }
 
         let startOfDay: String

@@ -134,14 +134,7 @@ struct CategoryOptions: DynamicOptionsProvider {
     func defaultResult() async -> String? { "All Categories" }
 
     func results() async throws -> [String] {
-        let names: [String]
-        do {
-            names = try await SharedStore.shared.settings().rootNames
-        } catch {
-            guard let report = SharedStore.load(excludeAFK: true) ?? SharedStore.load(excludeAFK: false)
-            else { throw error }
-            names = report.roots
-        }
+        let names = try await SharedStore.shared.categoryNames()
         return ["All Categories"] + names
     }
 }
@@ -213,9 +206,9 @@ struct CategoryTimelineProvider: AppIntentTimelineProvider {
         let report: CategoryReport?
         var errorMessage: String?
         do {
-            report = try await SharedStore.shared.report(excludeAFK: excludeAFK, now: now, maxAge: refreshInterval)
+            report = try await SharedStore.shared.report(excludeAFK: excludeAFK, maxAge: refreshInterval)
         } catch {
-            report = SharedStore.load(excludeAFK: excludeAFK, now: now)
+            report = await SharedStore.shared.cachedReport(excludeAFK: excludeAFK)
             errorMessage = report == nil ? "Start ActivityWatch" : "Offline · Cached"
         }
 

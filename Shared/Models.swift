@@ -203,6 +203,8 @@ struct CategoryReport: Codable, Sendable {
 
     func snapshot(range: TimeRange, focus: String?, calendar: Calendar = .current) -> CategorySnapshot {
         let period = range.period(now: fetchedAt, calendar: calendar, daySettings: settings)
+        // A skipped local boundary can resolve to a later hour than the configured one.
+        let startHour = calendar.component(.hour, from: period.start)
         var totals: [[String]: Double] = [:]
         var daily: [DailyDuration] = []
         var hourly = range.isSingleDay ? Array<Double?>(repeating: nil, count: 24) : []
@@ -218,7 +220,7 @@ struct CategoryReport: Codable, Sendable {
                 if range.isSingleDay {
                     // Merge repeated wall-clock hours and leave skipped hours empty.
                     let hour = calendar.component(.hour, from: slice.start)
-                    index = (hour - settings.startOfDayComponents.hour + 24) % 24
+                    index = (hour - startHour + 24) % 24
                 }
                 var subtotal = 0.0
                 for category in slice.categories {
