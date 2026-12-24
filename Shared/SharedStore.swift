@@ -1,120 +1,84 @@
 import Foundation
-import WidgetKit
 
-/// Cache used by the WidgetKit extension.
-/// Uses the extension's Application Support container.
-enum SharedStore {
-    static let appGroupID = "group.com.0xbrayo.aw-widgets" // reserved for future App Group use
-    static let selectedRangeKey = "selectedTimeRange"
-    static let lastErrorKey = "lastError"
+/// One report per AFK mode. Range and category selections belong to each widget.
+actor SharedStore {
+    static let shared = SharedStore()
+    private let settingsURL: URL
+    private let fetchSettings: @Sendable () async throws -> AWUserSettings
+    private var pendingSettings: Task<AWUserSettings, Error>?
+    private var pending: [Bool: (revision: UUID, task: Task<CategoryReport, Error>)] = [:]
 
-    private static var supportDir: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+    init(
+        settingsURL: URL = SharedStore.directory.appendingPathComponent("settings.json"),
+        fetchSettings: @escaping @Sendable () async throws -> AWUserSettings = { try await AWClient().fetchSettings() }
+    ) {
+        self.settingsURL = settingsURL
+        self.fetchSettings = fetchSettings
+    }
+
+    /// The picker and both AFK modes share one persistent copy of the AW rules.
+    func settings(forceRefresh: Bool = false) async throws -> AWUserSettings {
+        if let task = pendingSettings { return try await task.value }
+        if !forceRefresh, let data = try? Data(contentsOf: settingsURL),
+           let saved = try? JSONDecoder().decode(AWUserSettings.self, from: data) {
+            return saved
+        }
+        let task = Task {
+            let fresh = try await fetchSettings()
+            try JSONEncoder().encode(fresh).write(to: settingsURL, options: .atomic)
+            return fresh
+        }
+        pendingSettings = task
+        defer { pendingSettings = nil }
+        return try await task.value
+    }
+
+    /// A manual settings change also invalidates recent reports in both AFK modes.
+    func report(excludeAFK: Bool, now: Date, maxAge: TimeInterval) async throws -> CategoryReport {
+        let settings = try await settings()
+        if let saved = Self.load(excludeAFK: excludeAFK, now: now),
+           saved.settingsRevision == settings.revision, now.timeIntervalSince(saved.fetchedAt) < maxAge {
+            return saved
+        }
+        if let request = pending[excludeAFK], request.revision == settings.revision {
+            return try await request.task.value
+        }
+        let task = Task {
+            try await AWClient().fetchReport(excludeAFK: excludeAFK, settings: settings, now: now)
+        }
+        pending[excludeAFK] = (settings.revision, task)
+        defer {
+            if pending[excludeAFK]?.revision == settings.revision { pending[excludeAFK] = nil }
+        }
+        let report = try await task.value
+        if pending[excludeAFK]?.revision == settings.revision {
+            Self.save(report, excludeAFK: excludeAFK)
+        }
+        return report
+    }
+
+    private static let directory: URL = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let dir = base.appendingPathComponent("aw-widgets", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
-    }
-
-    private static func snapshotURL(for range: TimeRange) -> URL {
-        supportDir.appendingPathComponent("snapshot-\(range.rawValue).json")
-    }
-
-    private static var metaURL: URL {
-        supportDir.appendingPathComponent("meta.json")
-    }
-
-    private struct Meta: Codable {
-        var selectedRange: String
-        var lastError: String?
-        var startOfDay: String?
-        var startOfWeek: String?
-    }
-
-    private static let encoder: JSONEncoder = {
-        let e = JSONEncoder()
-        e.dateEncodingStrategy = .iso8601
-        e.outputFormatting = [.sortedKeys]
-        return e
     }()
 
-    private static let decoder: JSONDecoder = {
-        let d = JSONDecoder()
-        d.dateDecodingStrategy = .iso8601
-        return d
-    }()
-
-    static func save(_ snapshot: CategorySnapshot, daySettings: DaySettings? = nil, reloadTimelines: Bool = true) {
-        do {
-            let data = try encoder.encode(snapshot)
-            try data.write(to: snapshotURL(for: snapshot.timeRange), options: .atomic)
-            writeMeta(
-                selected: snapshot.timeRange,
-                error: snapshot.errorMessage,
-                daySettings: daySettings ?? self.daySettings
-            )
-            if reloadTimelines {
-                WidgetCenter.shared.reloadAllTimelines()
-            }
-        } catch {
-            writeMeta(
-                selected: snapshot.timeRange,
-                error: error.localizedDescription,
-                daySettings: daySettings ?? self.daySettings
-            )
-        }
+    private static func reportURL(excludeAFK: Bool) -> URL {
+        directory.appendingPathComponent(excludeAFK ? "active-days.json" : "all-days.json")
     }
 
-    static func load(range: TimeRange) -> CategorySnapshot? {
-        let url = snapshotURL(for: range)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? decoder.decode(CategorySnapshot.self, from: data)
+    private static func save(_ report: CategoryReport, excludeAFK: Bool) {
+        guard let data = try? JSONEncoder().encode(report) else { return }
+        try? data.write(to: reportURL(excludeAFK: excludeAFK), options: .atomic)
     }
 
-    static var selectedRange: TimeRange {
-        get {
-            guard let meta = readMeta(),
-                  let range = TimeRange(rawValue: meta.selectedRange)
-            else { return .today }
-            return range
-        }
-        set {
-            writeMeta(selected: newValue, error: lastError, daySettings: daySettings)
-        }
-    }
-
-    static var lastError: String? {
-        readMeta()?.lastError
-    }
-
-    /// Cached AW day boundaries (defaults match aw-webui until first successful settings fetch).
-    static var daySettings: DaySettings {
-        get {
-            guard let meta = readMeta() else { return .awDefaults }
-            return DaySettings(
-                startOfDay: meta.startOfDay ?? DaySettings.awDefaults.startOfDay,
-                startOfWeek: meta.startOfWeek ?? DaySettings.awDefaults.startOfWeek
-            )
-        }
-        set {
-            writeMeta(selected: selectedRange, error: lastError, daySettings: newValue)
-        }
-    }
-
-    private static func readMeta() -> Meta? {
-        guard let data = try? Data(contentsOf: metaURL) else { return nil }
-        return try? JSONDecoder().decode(Meta.self, from: data)
-    }
-
-    private static func writeMeta(selected: TimeRange, error: String?, daySettings: DaySettings) {
-        let meta = Meta(
-            selectedRange: selected.rawValue,
-            lastError: error,
-            startOfDay: daySettings.startOfDay,
-            startOfWeek: daySettings.startOfWeek
-        )
-        if let data = try? JSONEncoder().encode(meta) {
-            try? data.write(to: metaURL, options: .atomic)
-        }
+    static func load(excludeAFK: Bool, now: Date = Date()) -> CategoryReport? {
+        guard let data = try? Data(contentsOf: reportURL(excludeAFK: excludeAFK)),
+              let report = try? JSONDecoder().decode(CategoryReport.self, from: data),
+              report.fetchedAt <= now,
+              report.days.last?.interval.start == TimeRange.today.period(now: now, daySettings: report.settings).start
+        else { return nil }
+        return report
     }
 }
