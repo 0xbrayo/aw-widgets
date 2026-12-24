@@ -80,4 +80,4 @@ The widget connects to ActivityWatch at `127.0.0.1:5600`. Categories are edited 
 
 ## License
 
-MIT (or match your preference).
+[MIT](LICENSE)
