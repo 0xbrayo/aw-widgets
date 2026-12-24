@@ -188,28 +188,37 @@ struct CategoryTimelineProvider: AppIntentTimelineProvider {
     }
 
     func snapshot(for configuration: CategoryWidgetConfiguration, in context: Context) async -> CategoryEntry {
-        await entry(for: configuration, context: context)
+        await entry(for: configuration, family: context.family, preview: context.isPreview)
     }
 
     func timeline(for configuration: CategoryWidgetConfiguration, in context: Context) async -> Timeline<CategoryEntry> {
-        let current = await entry(for: configuration, context: context)
+        let current = await entry(for: configuration, family: context.family, preview: context.isPreview)
         let next = current.date.addingTimeInterval(refreshInterval)
         return Timeline(entries: [current], policy: .after(next))
     }
 
-    private func entry(for configuration: CategoryWidgetConfiguration, context: Context) async -> CategoryEntry {
-        let selection = WidgetSelection(configuration, family: context.family, preview: context.isPreview)
+    func entry(for configuration: CategoryWidgetConfiguration, family: WidgetFamily,
+               preview: Bool, store: SharedStore = .shared) async -> CategoryEntry {
+        let selection = WidgetSelection(configuration, family: family, preview: preview)
         let range = selection.range
         let focus = selection.focus
         let excludeAFK = configuration.excludeAFK
         let now = Date()
         let report: CategoryReport?
         var errorMessage: String?
-        do {
-            report = try await SharedStore.shared.report(excludeAFK: excludeAFK, maxAge: refreshInterval)
-        } catch {
-            report = await SharedStore.shared.cachedReport(excludeAFK: excludeAFK)
-            errorMessage = report == nil ? "Start ActivityWatch" : "Offline · Cached"
+        if preview {
+            // Browsing the widget gallery must never query or persist activity history.
+            guard let cached = await store.cachedReport(excludeAFK: excludeAFK) else {
+                return CategoryEntry(date: now, snapshot: .placeholder, focus: nil)
+            }
+            report = cached
+        } else {
+            do {
+                report = try await store.report(excludeAFK: excludeAFK, maxAge: refreshInterval)
+            } catch {
+                report = await store.cachedReport(excludeAFK: excludeAFK)
+                errorMessage = report == nil ? "Start ActivityWatch" : "Offline · Cached"
+            }
         }
 
         var snapshot: CategorySnapshot
