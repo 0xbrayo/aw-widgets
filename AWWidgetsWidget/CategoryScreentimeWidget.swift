@@ -2,35 +2,171 @@ import WidgetKit
 import SwiftUI
 import AppIntents
 import AppKit
+import OSLog
 
 // MARK: - Configuration
 
 struct CategoryWidgetConfiguration: WidgetConfigurationIntent {
     static var title: LocalizedStringResource = "Screen Time by Category"
-    static var description = IntentDescription("ActivityWatch screen time broken down by your categories.")
+    static var description = IntentDescription("Click ↻ on the widget to refresh categories and colors.")
 
-    @Parameter(title: "Time Range", default: .today)
-    var timeRange: TimeRangeAppEnum
+    // Keep values primitive so locally signed builds can restore them without
+    // resolving an AppEntity or AppEnum through the system's intent registry.
+    @Parameter(title: "Focus Category", optionsProvider: CategoryOptions())
+    var category: String?
+
+    @Parameter(title: "Time Range", optionsProvider: RangeOptions())
+    var timeRange: String?
+
+    @Parameter(title: "Exclude AFK Time", default: true)
+    var excludeAFK: Bool
+
+    @Parameter(title: "Widget Slot", description: "Choose a different slot for identical copies.",
+               optionsProvider: WidgetSlotOptions())
+    var slot: String?
+
+    var selectedRange: TimeRange {
+        // Existing widgets may store a raw value or a previous display label.
+        switch timeRange {
+        case "This Week": return .week
+        case "Last 7 Days": return .lastSevenDays
+        default:
+            return timeRange.flatMap(TimeRange.init(rawValue:))
+                ?? TimeRange.allCases.first { $0.displayName == timeRange }
+                ?? .today
+        }
+    }
+
+    var root: String? { category == "All Categories" ? nil : category }
 }
 
-enum TimeRangeAppEnum: String, AppEnum {
-    case today
-    case yesterday
-    case week
+// WidgetKit doesn't expose an instance identifier in TimelineProviderContext.
+// WidgetKit may reevaluate defaultResult on each reload. Keep Automatic stable
+// and allow identical copies to opt into distinct slots in Edit Widget.
+struct WidgetSlotOptions: DynamicOptionsProvider {
+    func defaultResult() async -> String? { "Automatic" }
 
-    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "Time Range")
-    static var caseDisplayRepresentations: [TimeRangeAppEnum: DisplayRepresentation] = [
-        .today: "Today",
-        .yesterday: "Yesterday",
-        .week: "This Week",
-    ]
+    func results() async throws -> [String] {
+        ["Automatic"] + (1...20).map { "Slot \($0)" }
+    }
+}
 
-    var timeRange: TimeRange {
-        switch self {
-        case .today: return .today
-        case .yesterday: return .yesterday
-        case .week: return .week
+struct WidgetSelection {
+    let key: String
+    let range: TimeRange
+    let focus: String?
+    let lastFocus: String?
+
+    init(_ configuration: CategoryWidgetConfiguration, family: WidgetFamily,
+         defaults: UserDefaults = .standard, preview: Bool = false) {
+        let category = configuration.root
+        let initialRange = configuration.selectedRange
+        let automatic = "\(configuration.excludeAFK).\(initialRange.rawValue).\(category ?? "")"
+        let slot = configuration.slot.flatMap { $0 == "Automatic" ? nil : $0 }
+        key = "selection.\(family.rawValue).\(slot ?? automatic)"
+        let saved = preview ? nil : defaults.dictionary(forKey: key) as? [String: String]
+        let editable = family != .systemSmall
+        let sameRange = saved?["initialRange"] == initialRange.rawValue
+        range = editable && sameRange ? saved?["range"].flatMap(TimeRange.init(rawValue:)) ?? initialRange : initialRange
+        let sameCategory = saved?["initialCategory"] == (category ?? "")
+        let previous = saved?["lastFocus"]
+        let remembered = category ?? previous
+        lastFocus = remembered
+        if editable && sameCategory, let mode = saved?["mode"] {
+            focus = mode == "focus" ? remembered : nil
+        } else {
+            focus = category
         }
+
+        guard !preview else { return }
+        var state = saved ?? [:]
+        if !sameRange { state["range"] = nil }
+        if !sameCategory { state["mode"] = nil }
+        state["initialRange"] = initialRange.rawValue
+        state["initialCategory"] = category ?? ""
+        state["lastFocus"] = remembered
+        if state != saved { defaults.set(state, forKey: key) }
+    }
+
+    static func select(_ choice: String, for key: String, defaults: UserDefaults = .standard) {
+        var state = defaults.dictionary(forKey: key) as? [String: String] ?? [:]
+        if TimeRange(rawValue: choice) != nil {
+            state["range"] = choice
+        } else if choice == "all" {
+            state["mode"] = "all"
+        } else if choice.hasPrefix("focus:") {
+            state["mode"] = "focus"
+            state["lastFocus"] = String(choice.dropFirst("focus:".count))
+        }
+        defaults.set(state, forKey: key)
+    }
+}
+
+struct SelectWidgetViewIntent: AppIntent {
+    static var title: LocalizedStringResource = "Change Widget View"
+    static var isDiscoverable: Bool { false }
+
+    @Parameter(title: "Widget") var key: String
+    @Parameter(title: "Selection") var choice: String
+
+    init() {}
+
+    init(key: String, choice: String) {
+        self.key = key
+        self.choice = choice
+    }
+
+    func perform() async throws -> some IntentResult {
+        WidgetSelection.select(choice, for: key)
+        return .result()
+    }
+}
+
+struct RangeOptions: DynamicOptionsProvider {
+    func defaultResult() async -> String? { "Today" }
+
+    func results() async throws -> [String] {
+        TimeRange.allCases.map(\.displayName)
+    }
+}
+
+struct CategoryOptions: DynamicOptionsProvider {
+    func defaultResult() async -> String? { "All Categories" }
+
+    func results() async throws -> [String] {
+        let names: [String]
+        do {
+            names = try await SharedStore.shared.settings().rootNames
+        } catch {
+            guard let report = SharedStore.load(excludeAFK: true) ?? SharedStore.load(excludeAFK: false)
+            else { throw error }
+            names = report.roots
+        }
+        return ["All Categories"] + names
+    }
+}
+
+struct RefreshCategoriesIntent: AppIntent {
+    static var title: LocalizedStringResource = "Refresh Categories and Colors"
+    static var isDiscoverable: Bool { false }
+
+    func perform() async throws -> some IntentResult {
+        _ = try await SharedStore.shared.settings(forceRefresh: true)
+        WidgetCenter.shared.reloadAllTimelines()
+        return .result()
+    }
+}
+
+struct RefreshCategoriesButton: View {
+    var body: some View {
+        Button(intent: RefreshCategoriesIntent()) {
+            Image(systemName: "arrow.clockwise")
+                .font(.caption.bold())
+                .frame(width: 18, height: 18)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Refresh categories and colors")
     }
 }
 
@@ -39,7 +175,9 @@ enum TimeRangeAppEnum: String, AppEnum {
 struct CategoryEntry: TimelineEntry {
     let date: Date
     let snapshot: CategorySnapshot
-    let configuration: CategoryWidgetConfiguration
+    let focus: String?
+    var selectionKey = ""
+    var focusTarget: String?
 }
 
 struct CategoryTimelineProvider: AppIntentTimelineProvider {
@@ -52,52 +190,50 @@ struct CategoryTimelineProvider: AppIntentTimelineProvider {
         CategoryEntry(
             date: Date(),
             snapshot: .placeholder,
-            configuration: CategoryWidgetConfiguration()
+            focus: nil
         )
     }
 
     func snapshot(for configuration: CategoryWidgetConfiguration, in context: Context) async -> CategoryEntry {
-        let range = configuration.timeRange.timeRange
-        let snap = SharedStore.load(range: range) ?? .placeholder
-        return CategoryEntry(date: Date(), snapshot: snap, configuration: configuration)
+        await entry(for: configuration, context: context)
     }
 
     func timeline(for configuration: CategoryWidgetConfiguration, in context: Context) async -> Timeline<CategoryEntry> {
-        let range = configuration.timeRange.timeRange
-        var snap = SharedStore.load(range: range)
+        let current = await entry(for: configuration, context: context)
+        let next = current.date.addingTimeInterval(refreshInterval)
+        return Timeline(entries: [current], policy: .after(next))
+    }
+
+    private func entry(for configuration: CategoryWidgetConfiguration, context: Context) async -> CategoryEntry {
+        let selection = WidgetSelection(configuration, family: context.family, preview: context.isPreview)
+        let range = selection.range
+        let focus = selection.focus
+        let excludeAFK = configuration.excludeAFK
         let now = Date()
-        let safeEnd = now.addingTimeInterval(-300)
-        let refreshBefore = safeEnd.addingTimeInterval(-refreshInterval)
-
-        // Widget may also refresh from AW if the companion app is not running.
-        if snap == nil || (snap?.isStale ?? true) {
-            if let fresh = try? await AWClient().fetchCategoryDurations(timeRange: range, to: safeEnd, now: now) {
-                SharedStore.save(fresh.snapshot, daySettings: fresh.daySettings, reloadTimelines: false)
-                snap = fresh.snapshot
-            }
-        } else if let cached = snap, cached.fetchedAt < refreshBefore {
-            if let delta = try? await AWClient().fetchCategoryDurations(timeRange: range, from: cached.fetchedAt, to: safeEnd, now: now) {
-                let merged = cached.merging(with: delta.snapshot, fetchedAt: delta.snapshot.fetchedAt)
-                SharedStore.save(merged, daySettings: delta.daySettings, reloadTimelines: false)
-                snap = merged
-            }
+        let report: CategoryReport?
+        var errorMessage: String?
+        do {
+            report = try await SharedStore.shared.report(excludeAFK: excludeAFK, now: now, maxAge: refreshInterval)
+        } catch {
+            report = SharedStore.load(excludeAFK: excludeAFK, now: now)
+            errorMessage = report == nil ? "Start ActivityWatch" : "Offline · Cached"
         }
 
-        var displaySnap = snap ?? .emptyWith(range: range)
-        if displaySnap.fetchedAt <= safeEnd {
-            if let deltaUncached = try? await AWClient().fetchCategoryDurations(timeRange: range, from: safeEnd, to: now, now: now) {
-                displaySnap = displaySnap.merging(with: deltaUncached.snapshot, fetchedAt: deltaUncached.snapshot.fetchedAt)
-            }
+        var snapshot: CategorySnapshot
+        let roots = report?.roots ?? []
+        let lastFocus = selection.lastFocus.flatMap { roots.contains($0) ? $0 : nil }
+        let target = lastFocus ?? roots.first { $0 == "Work" } ?? roots.first
+        if let report, let focus, !report.roots.contains(focus) {
+            snapshot = .empty.withError("Choose a new category")
+        } else if let report {
+            snapshot = report.snapshot(range: range, focus: focus).withError(errorMessage)
+            if focus == nil { snapshot.baseCategory = lastFocus }
+        } else {
+            snapshot = .empty.withError(errorMessage)
         }
-
-        let entry = CategoryEntry(
-            date: now,
-            snapshot: displaySnap,
-            configuration: configuration
-        )
-        // Reload on a modest cadence; companion app also triggers reloads.
-        let next = Calendar.current.date(byAdding: .minute, value: 5, to: now) ?? now.addingTimeInterval(300)
-        return Timeline(entries: [entry], policy: .after(next))
+        Logger(subsystem: "com.0xbrayo.aw-widgets.widget", category: "Timeline")
+            .notice("Report range=\(snapshot.timeRange.rawValue, privacy: .public) focused=\(focus != nil, privacy: .public) excludeAFK=\(excludeAFK, privacy: .public)")
+        return CategoryEntry(date: now, snapshot: snapshot, focus: focus, selectionKey: selection.key, focusTarget: target)
     }
 }
 
@@ -118,7 +254,7 @@ struct CategoryScreentimeWidget: Widget {
                 }
         }
         .configurationDisplayName("AW Categories")
-        .description("Screen time per ActivityWatch category.")
+        .description("Screen time on this Mac. Click ↻ on the widget to refresh categories and colors.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
     }
 }
@@ -130,158 +266,19 @@ struct CategoryWidgetView: View {
     let entry: CategoryEntry
 
     var body: some View {
-        switch family {
-        case .systemSmall:
-            SmallCategoryView(snapshot: entry.snapshot, range: entry.configuration.timeRange.timeRange)
-        case .systemMedium:
-            MediumCategoryView(snapshot: entry.snapshot, range: entry.configuration.timeRange.timeRange)
-        default:
-            LargeCategoryView(snapshot: entry.snapshot, range: entry.configuration.timeRange.timeRange)
-        }
-    }
-}
-
-struct SmallCategoryView: View {
-    let snapshot: CategorySnapshot
-    let range: TimeRange
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let snapshot = entry.snapshot
+        if let error = snapshot.errorMessage, snapshot.fetchedAt == .distantPast {
             HStack {
-                Text(range.displayName)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Image(systemName: "chart.bar.fill")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                Label(error, systemImage: "exclamationmark.circle").font(.caption)
+                RefreshCategoriesButton()
             }
-            Text(DurationFormat.short(snapshot.totalSeconds))
-                .font(.title2.weight(.bold).monospacedDigit())
-                .minimumScaleFactor(0.7)
-                .lineLimit(1)
-
-            if let top = snapshot.categories.first {
-                HStack(spacing: 4) {
-                    Circle().fill(top.color).frame(width: 6, height: 6)
-                    Text(top.label)
-                        .font(.caption2)
-                        .lineLimit(1)
-                    Spacer()
-                    Text(DurationFormat.compact(top.seconds))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            } else if let err = snapshot.errorMessage {
-                Text(err)
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .lineLimit(3)
-            } else {
-                Text("No data")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 0)
-        }
-    }
-}
-
-struct MediumCategoryView: View {
-    let snapshot: CategorySnapshot
-    let range: TimeRange
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Screen Time · \(range.displayName)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(DurationFormat.short(snapshot.totalSeconds))
-                    .font(.caption.weight(.semibold).monospacedDigit())
-            }
-
-            if !snapshot.categories.isEmpty {
-                WidgetBarStack(categories: Array(snapshot.categories.prefix(6)), total: snapshot.totalSeconds)
-                    .frame(height: 8)
-                    .clipShape(Capsule())
-            }
-
-            VStack(spacing: 4) {
-                ForEach(Array(snapshot.categories.prefix(4))) { cat in
-                    WidgetCategoryRow(category: cat, total: snapshot.totalSeconds)
-                }
-            }
-
-            if snapshot.categories.isEmpty {
-                emptyOrError
-            }
-            Spacer(minLength: 0)
-        }
-    }
-
-    @ViewBuilder
-    private var emptyOrError: some View {
-        if let err = snapshot.errorMessage {
-            Text(err)
-                .font(.caption2)
-                .foregroundStyle(.orange)
         } else {
-            Text("No activity yet")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-}
-
-struct LargeCategoryView: View {
-    let snapshot: CategorySnapshot
-    let range: TimeRange
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("ActivityWatch")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text(range.displayName)
-                        .font(.headline)
+            VStack(alignment: .leading, spacing: 2) {
+                if let error = snapshot.errorMessage {
+                    Text(error).font(.caption2).foregroundStyle(.secondary)
                 }
-                Spacer()
-                Text(DurationFormat.short(snapshot.totalSeconds))
-                    .font(.title2.weight(.bold).monospacedDigit())
-            }
-
-            if !snapshot.categories.isEmpty {
-                WidgetBarStack(categories: Array(snapshot.categories.prefix(8)), total: snapshot.totalSeconds)
-                    .frame(height: 10)
-                    .clipShape(Capsule())
-            }
-
-            VStack(spacing: 5) {
-                ForEach(Array(snapshot.categories.prefix(8))) { cat in
-                    WidgetCategoryRow(category: cat, total: snapshot.totalSeconds, showFullLabel: true)
-                }
-            }
-
-            if snapshot.categories.isEmpty {
-                if let err = snapshot.errorMessage {
-                    Text(err).font(.caption).foregroundStyle(.orange)
-                } else {
-                    Text("No activity for this period.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Spacer(minLength: 0)
-
-            if snapshot.fetchedAt != .distantPast {
-                Text("Updated \(snapshot.fetchedAt, style: .time)")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                FocusView(family: family, root: entry.focus, snapshot: snapshot,
+                          selectionKey: entry.selectionKey, focusTarget: entry.focusTarget)
             }
         }
     }
@@ -290,7 +287,6 @@ struct LargeCategoryView: View {
 struct WidgetCategoryRow: View {
     let category: CategoryDuration
     let total: Double
-    var showFullLabel: Bool = false
 
     private var pct: Int {
         guard total > 0 else { return 0 }
@@ -302,7 +298,7 @@ struct WidgetCategoryRow: View {
             Circle()
                 .fill(category.color)
                 .frame(width: 7, height: 7)
-            Text(showFullLabel ? category.fullLabel : category.label)
+            Text(category.label)
                 .font(.caption)
                 .lineLimit(1)
             Spacer(minLength: 4)
@@ -318,55 +314,28 @@ struct WidgetCategoryRow: View {
     }
 }
 
-struct WidgetBarStack: View {
-    let categories: [CategoryDuration]
-    let total: Double
-
-    var body: some View {
-        GeometryReader { geo in
-            HStack(spacing: 1) {
-                ForEach(categories) { cat in
-                    let w = total > 0 ? geo.size.width * CGFloat(cat.seconds / total) : 0
-                    Rectangle()
-                        .fill(cat.color)
-                        .frame(width: max(w, cat.seconds > 0 ? 2 : 0))
-                }
-            }
-        }
-    }
-}
-
 // MARK: - Placeholder data
 
 extension CategorySnapshot {
-    static let placeholder = CategorySnapshot(
-        fetchedAt: Date(),
-        timeRange: .today,
-        periodStart: Date(),
-        periodEnd: Date(),
-        totalSeconds: 4 * 3600 + 32 * 60,
-        categories: [
-            CategoryDuration(path: ["Work", "Programming"], seconds: 2.5 * 3600, colorHex: "#34C759"),
-            CategoryDuration(path: ["Media", "Video"], seconds: 0.8 * 3600, colorHex: "#FF3B30"),
-            CategoryDuration(path: ["Comms", "IM"], seconds: 0.5 * 3600, colorHex: "#5AC8FA"),
-            CategoryDuration(path: ["Learning"], seconds: 0.4 * 3600, colorHex: "#7B64FF"),
-            CategoryDuration(path: ["Uncategorized"], seconds: 0.2 * 3600, colorHex: "#8E8E93"),
-        ],
-        serverHostname: "Mac",
-        errorMessage: nil
-    )
-
-    static func emptyWith(range: TimeRange) -> CategorySnapshot {
-        let period = range.period(daySettings: SharedStore.daySettings)
+    static let placeholder: CategorySnapshot = {
+        let now = Date()
+        let start = Calendar.current.startOfDay(for: now)
+        let samples: [[String: Double]] = [
+            ["Work": 2400, "Comms": 600], ["Work": 3000],
+            ["Work": 1500, "Media": 1200], ["Media": 900, "Comms": 600],
+        ]
+        var segments = Array(repeating: [String: Double](), count: 24)
+        var totals: [String: Double] = [:]
+        for (index, sample) in samples.enumerated() {
+            segments[9 + index] = sample
+            for (root, seconds) in sample { totals[root, default: 0] += seconds }
+        }
+        let categories = totals.map { CategoryDuration(path: [$0.key], seconds: $0.value, colorHex: nil) }
         return CategorySnapshot(
-            fetchedAt: Date(),
-            timeRange: range,
-            periodStart: period.start,
-            periodEnd: period.end,
-            totalSeconds: 0,
-            categories: [],
-            serverHostname: nil,
-            errorMessage: SharedStore.lastError
+            fetchedAt: now, timeRange: .today, periodStart: start, periodEnd: now,
+            totalSeconds: totals.values.reduce(0, +), categories: categories.sorted { $0.seconds > $1.seconds },
+            serverHostname: "Mac", errorMessage: nil,
+            hourly: segments.map { $0.values.reduce(0, +) }, segments: segments
         )
-    }
+    }()
 }
