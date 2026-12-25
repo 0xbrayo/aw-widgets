@@ -21,101 +21,62 @@ struct AWClient: Sendable {
         return try AWUserSettings(from: settings)
     }
 
-    func fetchCategoryClasses() async throws -> [AWCategoryClass] {
-        try await fetchSettings().classes
+    /// Query all seven local days in one request. The widget selects a range and root locally.
+    func fetchReport(excludeAFK: Bool, settings: AWUserSettings, now: Date = Date()) async throws -> CategoryReport {
+        let host = try await fetchServerInfo().hostname
+        let days = TimeRange.lastSevenDays(now: now, daySettings: settings.daySettings)
+        let groups = days.enumerated().map { index, day in
+            CategoryReport.Day.periods(in: day, hourly: index >= days.count - 2)
+        }
+        let periods = groups.joined().map {
+            "\(Self.iso8601.string(from: $0.start))/\(Self.iso8601.string(from: $0.end))"
+        }
+        let lines = Self.queryLines(host: host, classes: settings.classes, excludeAFK: excludeAFK)
+        let body: [String: AnyCodableJSON] = [
+            "timeperiods": .array(periods.map { .string($0) }),
+            "query": .array(lines.map { .string($0) }),
+        ]
+        let results: [[QueryEvent]] = try await post("/query/", body: body)
+        guard results.count == periods.count else {
+            throw AWClientError.decoding("Unexpected number of ActivityWatch periods")
+        }
+
+        var offset = 0
+        let breakdown = zip(days, groups).map { interval, group in
+            let slices = group.map { period in
+                let events = results[offset]
+                offset += 1
+                let categories = events.compactMap { event -> CategoryDuration? in
+                    guard let path = event.categoryPath else { return nil }
+                    return CategoryDuration(path: path, seconds: event.durationSeconds, colorHex: nil)
+                }
+                return CategoryReport.Slice(start: period.start, categories: categories)
+            }
+            return CategoryReport.Day(interval: interval, slices: slices)
+        }
+        return CategoryReport(
+            hostname: host, fetchedAt: now, settings: settings.daySettings,
+            roots: settings.rootNames, colors: settings.categoryColors, days: breakdown,
+            settingsRevision: settings.revision
+        )
     }
 
-    /// Query screentime per category for a time range (AFK-filtered, window events).
-    /// Also returns day-boundary settings from the same `/settings` fetch.
-    func fetchCategoryDurations(
-        timeRange: TimeRange,
-        from explicitStart: Date? = nil,
-        to explicitEnd: Date? = nil,
-        hostname: String? = nil,
-        now: Date = Date()
-    ) async throws -> (snapshot: CategorySnapshot, daySettings: DaySettings) {
-        let info = try await fetchServerInfo()
-        let host = hostname ?? info.hostname
-        let userSettings = try await fetchSettings()
-        let classes = userSettings.classes
-        let boundaries = userSettings.daySettings
-        var colorByPath = [String: String]()
-        for c in classes {
-            if let hex = c.colorHex {
-                colorByPath[c.name.joined(separator: "/")] = hex
-            }
+    static func queryLines(host: String, classes: [AWCategoryClass], excludeAFK: Bool) -> [String] {
+        // Use exact bucket IDs so a similarly named host cannot contribute time.
+        let window = jsonEncoded("aw-watcher-window_\(host)") ?? "\"\""
+        var lines = ["events = flood(query_bucket(\(window)));"]
+        if excludeAFK {
+            let afk = jsonEncoded("aw-watcher-afk_\(host)") ?? "\"\""
+            lines += [
+                "not_afk = flood(query_bucket(\(afk)));",
+                "not_afk = filter_keyvals(not_afk, \"status\", [\"not-afk\"]);",
+                "events = filter_period_intersect(events, not_afk);",
+            ]
         }
-
-        let period = timeRange.period(now: now, daySettings: boundaries)
-        let queryStart = explicitStart ?? period.start
-        let queryEnd = explicitEnd ?? period.end
-        let isoStart = Self.iso8601.string(from: queryStart)
-        let isoEnd = Self.iso8601.string(from: queryEnd)
-        let timeperiod = "\(isoStart)/\(isoEnd)"
-
-        // categorize() expects list of (name, rule) tuples embedded as Query2 source
-        // (not a JSON string value). Only regex fields need the webui-style
-        // backslash un-escape so `\w` etc. reach the engine as intended.
-        let categoriesLiteral = Self.categoriesQueryLiteral(classes)
-
-        let windowBucket = "aw-watcher-window_\(host)"
-        let afkBucket = "aw-watcher-afk_\(host)"
-
-        let queryLines = [
-            "events = flood(query_bucket(find_bucket(\"\(windowBucket)\")));",
-            "not_afk = flood(query_bucket(find_bucket(\"\(afkBucket)\")));",
-            "not_afk = filter_keyvals(not_afk, \"status\", [\"not-afk\"]);",
-            "events = filter_period_intersect(events, not_afk);",
-            "events = categorize(events, \(categoriesLiteral));",
-            "cat_events = merge_events_by_keys(events, [\"$category\"]);",
-            "cat_events = sort_by_duration(cat_events);",
-            "RETURN = cat_events;",
+        return lines + [
+            "events = categorize(events, \(categoriesQueryLiteral(classes)));",
+            "RETURN = merge_events_by_keys(events, [\"$category\"]);",
         ]
-
-        let body: [String: AnyCodableJSON] = [
-            "timeperiods": .array([.string(timeperiod)]),
-            "query": .array(queryLines.map { .string($0) }),
-        ]
-
-        let results: [AnyCodableJSON] = try await post("/query/", body: body)
-        guard let first = results.first else {
-            let empty = CategorySnapshot(
-                fetchedAt: queryEnd,
-                timeRange: timeRange,
-                periodStart: period.start,
-                periodEnd: queryEnd,
-                totalSeconds: 0,
-                categories: [],
-                serverHostname: host,
-                errorMessage: nil
-            )
-            return (empty, boundaries)
-        }
-
-        let events = try Self.decodeQueryEvents(first)
-        let categories: [CategoryDuration] = events.compactMap { event in
-            guard let path = event.categoryPath else { return nil }
-            let key = path.joined(separator: "/")
-            let inherited = Self.inheritedColor(path: path, map: colorByPath)
-            return CategoryDuration(
-                path: path,
-                seconds: event.durationSeconds,
-                colorHex: inherited
-            )
-        }
-
-        let total = categories.reduce(0.0) { $0 + $1.seconds }
-        let snap = CategorySnapshot(
-            fetchedAt: queryEnd,
-            timeRange: timeRange,
-            periodStart: period.start,
-            periodEnd: queryEnd,
-            totalSeconds: total,
-            categories: categories,
-            serverHostname: host,
-            errorMessage: nil
-        )
-        return (snap, boundaries)
     }
 
     // MARK: - Networking
@@ -127,6 +88,7 @@ struct AWClient: Sendable {
         let requestURL = URL(string: resolved) ?? url
         var request = URLRequest(url: requestURL)
         request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 15
         let (data, response) = try await session.data(for: request)
         try Self.throwIfNeeded(response: response, data: data)
@@ -190,27 +152,11 @@ struct AWClient: Sendable {
         return String(data: data, encoding: .utf8)
     }
 
-    private static func inheritedColor(path: [String], map: [String: String]) -> String? {
-        // Prefer most specific path color, then walk up to root.
-        var parts = path
-        while !parts.isEmpty {
-            let key = parts.joined(separator: "/")
-            if let hex = map[key] { return hex }
-            parts.removeLast()
-        }
-        return nil
-    }
-
     private static let iso8601: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return f
     }()
-
-    private static func decodeQueryEvents(_ value: AnyCodableJSON) throws -> [QueryEvent] {
-        let data = try JSONEncoder().encode(value)
-        return try JSONDecoder().decode([QueryEvent].self, from: data)
-    }
 }
 
 // MARK: - Response models
@@ -222,11 +168,27 @@ struct ServerInfo: Codable, Sendable {
 }
 
 /// Subset of AW `/settings` used by the widget (categories + day boundaries).
-struct AWUserSettings: Sendable {
+struct AWUserSettings: Codable, Sendable {
+    let revision: UUID
+    // Optional so existing settings files still decode. Missing rules need another lookup.
+    let classesMissing: Bool?
     let classes: [AWCategoryClass]
     let daySettings: DaySettings
 
+    // Keep only explicit colors. An uncolored child gets its own stable fallback.
+    var categoryColors: [String: String] {
+        classes.reduce(into: [:]) { colors, category in
+            colors[category.name.joined(separator: "/")] = category.colorHex
+        }
+    }
+
+    var rootNames: [String] {
+        classes.filter { $0.name.count == 1 }.compactMap { $0.name.first }
+    }
+
     init(from settings: [String: AnyCodableJSON]) throws {
+        revision = UUID()
+        classesMissing = settings["classes"] == nil
         if let classesValue = settings["classes"] {
             let data = try JSONEncoder().encode(classesValue)
             classes = try JSONDecoder().decode([AWCategoryClass].self, from: data)

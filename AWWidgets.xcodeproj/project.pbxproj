@@ -17,6 +17,7 @@
 		A128001F8D19E41A6E8D5DC7 /* SharedStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1B31E808E9EC02FFC9178E7 /* SharedStore.swift */; };
 		A9921905A983B78D5926AECC /* CategoryScreentimeWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60550C2E7091BAD79B095590 /* CategoryScreentimeWidget.swift */; };
 		ACDB826DB1EBF0B810E0FBB1 /* AWWidgetsWidgetBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69D157D112A3F1F1CBE0CB9B /* AWWidgetsWidgetBundle.swift */; };
+		F2F88194F6BBCCB48762E6C4 /* FocusView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2930A9D65EBCF40C440F6A6 /* FocusView.swift */; };
 		F93AB418CC6303D3258B04DE /* AWWidgetsWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 591DBEFB30AE75DB59737B8D /* AWWidgetsWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		FDBE39DC879B53B168683826 /* AWClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3FC46D8C124E3D220EF9E73 /* AWClient.swift */; };
 /* End PBXBuildFile section */
@@ -52,6 +53,7 @@
 		69D157D112A3F1F1CBE0CB9B /* AWWidgetsWidgetBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AWWidgetsWidgetBundle.swift; sourceTree = "<group>"; };
 		7BDFBA78C3E19253264DC9D0 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
 		B1B31E808E9EC02FFC9178E7 /* SharedStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedStore.swift; sourceTree = "<group>"; };
+		B2930A9D65EBCF40C440F6A6 /* FocusView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusView.swift; sourceTree = "<group>"; };
 		C4A6C8070FE1E4D780DDE784 /* AWWidgets.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AWWidgets.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C75B5B697031D3D019FF3550 /* AWWidgetsWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AWWidgetsWidget.entitlements; sourceTree = "<group>"; };
 		D3FC46D8C124E3D220EF9E73 /* AWClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AWClient.swift; sourceTree = "<group>"; };
@@ -110,6 +112,7 @@
 				C75B5B697031D3D019FF3550 /* AWWidgetsWidget.entitlements */,
 				69D157D112A3F1F1CBE0CB9B /* AWWidgetsWidgetBundle.swift */,
 				60550C2E7091BAD79B095590 /* CategoryScreentimeWidget.swift */,
+				B2930A9D65EBCF40C440F6A6 /* FocusView.swift */,
 				DB2057F930102661B4BF464E /* Info.plist */,
 			);
 			path = AWWidgetsWidget;
@@ -233,6 +236,7 @@
 				FDBE39DC879B53B168683826 /* AWClient.swift in Sources */,
 				ACDB826DB1EBF0B810E0FBB1 /* AWWidgetsWidgetBundle.swift in Sources */,
 				A9921905A983B78D5926AECC /* CategoryScreentimeWidget.swift in Sources */,
+				F2F88194F6BBCCB48762E6C4 /* FocusView.swift in Sources */,
 				3DA4D84752F586E83A50DE02 /* Models.swift in Sources */,
 				A128001F8D19E41A6E8D5DC7 /* SharedStore.swift in Sources */,
 			);

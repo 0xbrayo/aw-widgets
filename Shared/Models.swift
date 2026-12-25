@@ -19,11 +19,6 @@ struct DaySettings: Codable, Sendable, Equatable {
         return (max(0, min(23, hour)), max(0, min(59, minute)))
     }
 
-    var startOfDayMinuteOffset: Int {
-        let c = startOfDayComponents
-        return c.hour * 60 + c.minute
-    }
-
     /// Whether weeks start on Monday (AW `isoWeek`) vs Sunday (`week`).
     var weekStartsOnMonday: Bool {
         startOfWeek.lowercased().hasPrefix("mon")
@@ -36,14 +31,26 @@ enum TimeRange: String, CaseIterable, Identifiable, Codable, Sendable {
     case today
     case yesterday
     case week
+    case lastSevenDays
 
     var id: String { rawValue }
+    var isSingleDay: Bool { self == .today || self == .yesterday }
+
+    var abbreviation: String {
+        switch self {
+        case .today: return "T"
+        case .yesterday: return "Y"
+        case .week: return "W"
+        case .lastSevenDays: return "7D"
+        }
+    }
 
     var displayName: String {
         switch self {
         case .today: return "Today"
         case .yesterday: return "Yesterday"
-        case .week: return "This Week"
+        case .week: return "Week"
+        case .lastSevenDays: return "7-days"
         }
     }
 
@@ -54,61 +61,36 @@ enum TimeRange: String, CaseIterable, Identifiable, Codable, Sendable {
     func period(
         now: Date = Date(),
         calendar: Calendar = .current,
-        daySettings: DaySettings = SharedStore.daySettings
+        daySettings: DaySettings = .awDefaults
     ) -> (start: Date, end: Date) {
-        let todayStart = Self.currentDayStart(now: now, calendar: calendar, daySettings: daySettings)
+        let days = Self.lastSevenDays(now: now, calendar: calendar, daySettings: daySettings)
         switch self {
-        case .today:
-            return (todayStart, now)
-        case .yesterday:
-            let start = calendar.date(byAdding: .day, value: -1, to: todayStart) ?? todayStart
-            return (start, todayStart)
+        case .today: return (days[6].start, now)
+        case .yesterday: return (days[5].start, days[6].start)
         case .week:
-            let start = Self.currentWeekStart(now: now, calendar: calendar, daySettings: daySettings)
-            return (start, now)
+            let firstWeekday = daySettings.weekStartsOnMonday ? 2 : 1
+            let weekday = calendar.component(.weekday, from: days[6].start)
+            return (days[6 - (weekday - firstWeekday + 7) % 7].start, now)
+        case .lastSevenDays: return (days[0].start, now)
         }
     }
 
-    /// Start of the offset-aware "today" (same idea as aw-webui `get_day_start_with_offset(get_today_with_offset())`).
-    static func currentDayStart(
-        now: Date = Date(),
+    /// Recompute the local boundary for each day, including 23/25-hour DST days.
+    static func lastSevenDays(
+        now: Date,
         calendar: Calendar = .current,
-        daySettings: DaySettings = SharedStore.daySettings
-    ) -> Date {
-        let offsetMinutes = daySettings.startOfDayMinuteOffset
+        daySettings: DaySettings
+    ) -> [DateInterval] {
         let (hour, minute) = daySettings.startOfDayComponents
-
-        // Logical calendar day: subtract offset, then take midnight of that moment.
-        let shifted = calendar.date(byAdding: .minute, value: -offsetMinutes, to: now) ?? now
-        let logicalMidnight = calendar.startOfDay(for: shifted)
-        return calendar.date(byAdding: DateComponents(hour: hour, minute: minute), to: logicalMidnight)
-            ?? logicalMidnight
-    }
-
-    /// Start of the offset-aware week containing "today".
-    static func currentWeekStart(
-        now: Date = Date(),
-        calendar: Calendar = .current,
-        daySettings: DaySettings = SharedStore.daySettings
-    ) -> Date {
-        let todayStart = currentDayStart(now: now, calendar: calendar, daySettings: daySettings)
-        // Week membership is based on the logical calendar day (before applying hour offset),
-        // matching moment's startOf('isoWeek'/'week') on the offset-aware date.
-        let offsetMinutes = daySettings.startOfDayMinuteOffset
-        let logicalMidnight = calendar.date(byAdding: .minute, value: -offsetMinutes, to: todayStart)
-            ?? calendar.startOfDay(for: todayStart)
-
-        var cal = calendar
-        cal.firstWeekday = daySettings.weekStartsOnMonday ? 2 : 1 // 1=Sun, 2=Mon
-
-        let weekday = cal.component(.weekday, from: logicalMidnight)
-        let daysFromWeekStart = (weekday - cal.firstWeekday + 7) % 7
-        let weekMidnight = cal.date(byAdding: .day, value: -daysFromWeekStart, to: logicalMidnight)
-            ?? logicalMidnight
-
-        let (hour, minute) = daySettings.startOfDayComponents
-        return cal.date(byAdding: DateComponents(hour: hour, minute: minute), to: weekMidnight)
-            ?? weekMidnight
+        func boundary(_ date: Date) -> Date {
+            calendar.date(bySettingHour: hour, minute: minute, second: 0, of: date)
+                ?? calendar.startOfDay(for: date)
+        }
+        let offset = now < boundary(now) ? -1 : 0
+        let starts = (-6...0).map { index in
+            boundary(calendar.date(byAdding: .day, value: index + offset, to: now) ?? now)
+        }
+        return zip(starts, starts.dropFirst() + [now]).map { DateInterval(start: $0, end: $1) }
     }
 }
 
@@ -180,6 +162,103 @@ struct CategoryDuration: Codable, Identifiable, Sendable, Hashable {
     }
 }
 
+struct DailyDuration: Codable, Sendable, Identifiable {
+    let date: Date
+    /// Future days have no measurement. An elapsed day can have zero activity.
+    let seconds: Double?
+    var id: Date { date }
+}
+
+/// Cache the unfiltered breakdown so a category change needs no new server query.
+struct CategoryReport: Codable, Sendable {
+    struct Slice: Codable, Sendable {
+        let start: Date
+        let categories: [CategoryDuration]
+    }
+
+    struct Day: Codable, Sendable {
+        let interval: DateInterval
+        let slices: [Slice]
+
+        /// Only today and yesterday need hourly detail. Clip the current hour to now.
+        static func periods(in day: DateInterval, hourly: Bool) -> [DateInterval] {
+            var periods: [DateInterval] = []
+            var start = day.start
+            while day.end.timeIntervalSince(start) >= 0.001 {
+                let end = hourly ? min(start.addingTimeInterval(3600), day.end) : day.end
+                periods.append(DateInterval(start: start, end: end))
+                start = end
+            }
+            return periods
+        }
+    }
+
+    let hostname: String
+    let fetchedAt: Date
+    let settings: DaySettings
+    let roots: [String]
+    var colors: [String: String]
+    let days: [Day]
+    var settingsRevision: UUID?
+
+    func snapshot(range: TimeRange, focus: String?, calendar: Calendar = .current) -> CategorySnapshot {
+        let period = range.period(now: fetchedAt, calendar: calendar, daySettings: settings)
+        // A skipped local boundary can resolve to a later hour than the configured one.
+        let startHour = calendar.component(.hour, from: period.start)
+        var totals: [[String]: Double] = [:]
+        var daily: [DailyDuration] = []
+        var hourly = range.isSingleDay ? Array<Double?>(repeating: nil, count: 24) : []
+        // Overview groups by root. Focus groups by immediate child and keeps
+        // time assigned directly to the root in a separate segment.
+        var segments = Array(repeating: [String: Double](), count: range.isSingleDay ? 24 : 7)
+        for day in days {
+            if range == .week && day.interval.start < period.start { continue }
+            if range.isSingleDay && day.interval.start != period.start { continue }
+            var seconds = 0.0
+            for slice in day.slices {
+                var index = daily.count
+                if range.isSingleDay {
+                    // Merge repeated wall-clock hours and leave skipped hours empty.
+                    let hour = calendar.component(.hour, from: slice.start)
+                    index = (hour - startHour + 24) % 24
+                }
+                var subtotal = 0.0
+                for category in slice.categories {
+                    let root = category.path.first ?? "Uncategorized"
+                    if let focus, root != focus { continue }
+                    let path = focus == nil ? [root] : Array(category.path.prefix(2))
+                    totals[path, default: 0] += category.seconds
+                    segments[index][path.joined(separator: "/"), default: 0] += category.seconds
+                    subtotal += category.seconds
+                }
+                if range.isSingleDay {
+                    hourly[index] = (hourly[index] ?? 0) + subtotal
+                }
+                seconds += subtotal
+            }
+            daily.append(DailyDuration(date: day.interval.start, seconds: seconds))
+        }
+        if range == .week {
+            // Preserve weekday positions without pulling previous-week data into the chart.
+            for index in daily.count..<7 {
+                if let date = calendar.date(byAdding: .day, value: index, to: period.start) {
+                    daily.append(DailyDuration(date: date, seconds: nil))
+                }
+            }
+        }
+        var categories: [CategoryDuration] = totals.map { path, seconds in
+            CategoryDuration(path: path, seconds: seconds, colorHex: colors[path.joined(separator: "/")])
+        }
+        categories.sort { $0.seconds == $1.seconds ? $0.id < $1.id : $0.seconds > $1.seconds }
+        return CategorySnapshot(
+            fetchedAt: fetchedAt, timeRange: range, periodStart: period.start, periodEnd: period.end,
+            totalSeconds: categories.reduce(0) { $0 + $1.seconds }, categories: categories,
+            serverHostname: hostname, errorMessage: nil, daily: daily, hourly: hourly,
+            segments: segments, focusColor: focus.flatMap { colors[$0] }
+        )
+    }
+}
+
 struct CategorySnapshot: Codable, Sendable {
     let fetchedAt: Date
     let timeRange: TimeRange
@@ -189,6 +268,27 @@ struct CategorySnapshot: Codable, Sendable {
     let categories: [CategoryDuration]
     let serverHostname: String?
     let errorMessage: String?
+    var daily: [DailyDuration] = []
+    var hourly: [Double?] = []
+    var segments: [[String: Double]] = []
+    var focusColor: String?
+
+    var baseCategory: String?
+
+    /// Segments are ordered bottom to top, independently of the ranked list.
+    func stack(at index: Int) -> [CategoryDuration] {
+        guard segments.indices.contains(index) else { return [] }
+        let values = segments[index]
+        var stack = categories.compactMap { category -> CategoryDuration? in
+            guard let seconds = values[category.id], seconds > 0 else { return nil }
+            return CategoryDuration(path: category.path, seconds: seconds, colorHex: category.colorHex)
+        }
+        if let baseCategory, let index = stack.firstIndex(where: { $0.path == [baseCategory] }), index > 0 {
+            let base = stack.remove(at: index)
+            stack.insert(base, at: 0)
+        }
+        return stack
+    }
 
     static let empty = CategorySnapshot(
         fetchedAt: .distantPast,
@@ -201,41 +301,6 @@ struct CategorySnapshot: Codable, Sendable {
         errorMessage: nil
     )
 
-    var isStale: Bool {
-        if Date().timeIntervalSince(fetchedAt) > 4 * 3600 { return true }
-        let currentPeriod = timeRange.period(daySettings: SharedStore.daySettings)
-        if currentPeriod.start != self.periodStart { return true }
-        return false
-    }
-
-    func merging(with delta: CategorySnapshot, fetchedAt: Date) -> CategorySnapshot {
-        var mergedCategories = self.categories
-        for cat in delta.categories {
-            if let idx = mergedCategories.firstIndex(where: { $0.id == cat.id }) {
-                let existing = mergedCategories[idx]
-                mergedCategories[idx] = CategoryDuration(
-                    path: existing.path,
-                    seconds: existing.seconds + cat.seconds,
-                    colorHex: existing.colorHex ?? cat.colorHex
-                )
-            } else {
-                mergedCategories.append(cat)
-            }
-        }
-        mergedCategories.sort { $0.seconds > $1.seconds }
-        
-        return CategorySnapshot(
-            fetchedAt: fetchedAt,
-            timeRange: self.timeRange,
-            periodStart: self.periodStart,
-            periodEnd: delta.periodEnd,
-            totalSeconds: self.totalSeconds + delta.totalSeconds,
-            categories: mergedCategories,
-            serverHostname: delta.serverHostname ?? self.serverHostname,
-            errorMessage: delta.errorMessage ?? self.errorMessage
-        )
-    }
-
     func withError(_ message: String?) -> CategorySnapshot {
         CategorySnapshot(
             fetchedAt: fetchedAt,
@@ -245,7 +310,11 @@ struct CategorySnapshot: Codable, Sendable {
             totalSeconds: totalSeconds,
             categories: categories,
             serverHostname: serverHostname,
-            errorMessage: message
+            errorMessage: message,
+            daily: daily,
+            hourly: hourly,
+            segments: segments,
+            focusColor: focusColor, baseCategory: baseCategory
         )
     }
 }
@@ -286,13 +355,13 @@ enum CategoryPalette {
     ]
 
     static func color(for path: [String]) -> String {
-        if let root = path.first, let hex = defaults[root] {
+        if path.count == 1, let root = path.first, let hex = defaults[root] {
             return hex
         }
         // Stable hash-ish color from path
         let hash = path.joined().utf8.reduce(0) { ($0 &* 31) &+ Int($1) }
         let hues: [String] = ["#FF9500", "#FF2D55", "#5856D6", "#007AFF", "#32ADE6", "#30B0C7", "#34C759"]
-        return hues[abs(hash) % hues.count]
+        return hues[Int(hash.magnitude % UInt(hues.count))]
     }
 }
 
